@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+
+CONFIG_PATH="${HOME}/.config/gitoscope/config.json"
+
+RED=$(tput setaf 1)
+GREEN=$(tput setaf 2)
+YELLOW=$(tput setaf 3)
+RESET=$(tput sgr0)
+
+validate_config() {
+    if [ ! -f "$CONFIG_PATH" ]; then
+        echo "Config file does not exist"
+        exit 1
+    fi
+
+    jq empty "$CONFIG_PATH" 2>/dev/null || {
+        echo "Invalid JSON config at ${CONFIG_PATH}"
+        exit 1
+    }
+
+    if ! jq -e ".${PROFILE}.BASE_PATH" "$CONFIG_PATH" >/dev/null; then
+        echo "Missing BASE_PATH for profile '${PROFILE}' in config."
+        exit 1
+    fi
+
+    if [[ -n "$SUBPROFILE" ]] && ! jq -e ".${PROFILE}.subprofiles.${SUBPROFILE}" "$CONFIG_PATH" >/dev/null; then
+        echo "Subprofile '${SUBPROFILE}' not found under profile '${PROFILE}' in config."
+        exit 1
+    fi
+}
+
+load_config() {
+    BASE_PATH=$(jq -r ".${PROFILE}.BASE_PATH" "$CONFIG_PATH" | sed "s#~#${HOME}#")
+
+    if [[ -n "$SUBPROFILE" ]]; then
+        REPOS_PATH="${BASE_PATH}/${SUBPROFILE}/${ORG}"
+        ORG_EXCLUDE_REGEX=$(jq -r \
+            "if .${PROFILE}.subprofiles.${SUBPROFILE}.ORG_EXCLUDE_REGEX then \
+                .${PROFILE}.subprofiles.${SUBPROFILE}.ORG_EXCLUDE_REGEX \
+            else \
+                .${PROFILE}.ORG_EXCLUDE_REGEX \
+            end" "$CONFIG_PATH")
+    else
+        REPOS_PATH="${BASE_PATH}/${ORG}"
+        ORG_EXCLUDE_REGEX=$(jq -r ".${PROFILE}.ORG_EXCLUDE_REGEX" "$CONFIG_PATH")
+    fi
+}
+
+# Repo status checker
+parse_and_check() {
+    local entries max_len=0
+
+    declare -a results=()
+    declare -A counts=(
+        ["diverged"]=0
+        ["ahead"]=0
+        ["behind"]=0
+        ["dirty"]=0
+        ["not_init"]=0
+        ["clean"]=0
+    )
+
+    cd "$REPOS_PATH" || { echo "Cannot access ${REPOS_PATH}"; exit 1; }
+
+    # Get list of repo directories
+    mapfile -t entries < <(find . -maxdepth 1 -type d \
+        | sed -e 's#./##' \
+        | grep -Ev "^.$|^[0-9]{2}-")
+
+    # Compute the max width of repo names for alignment
+    max_len=0
+    for entry in "${entries[@]}"; do
+        [ "${#entry}" -gt "${max_len}" ] && max_len="${#entry}"
+    done
+
+    # Prepare output
+    for entry in "${entries[@]}"; do
+        local status color
+        local count branch_status
+
+        pushd "$entry" > /dev/null || continue
+
+        if git rev-parse --is-inside-work-tree &> /dev/null; then
+            count=$(git status -s | wc -l)
+            branch_status=$(git status -sb 2>/dev/null)
+
+          if echo "$branch_status" | grep -q '\[ahead'; then
+              status="ahead"
+              color="$YELLOW"
+          elif echo "$branch_status" | grep -q '\[behind'; then
+              status="behind"
+              color="$YELLOW"
+          elif echo "$branch_status" | grep -q '\[.*diverged'; then
+              status="diverged"
+              color="$RED"
+          elif [ "$count" -gt 0 ]; then
+              status="dirty"
+              color="$RED"
+          else
+              status="clean"
+              color="$GREEN"
+          fi
+        else
+            status="not_init"
+            color="$RED"
+        fi
+
+        ((counts["$status"]++))
+        results+=("${entry}|${status}|${color}${status}${RESET}")
+
+        popd > /dev/null
+    done
+
+    # Priorité pour tri
+    declare -A priority=(
+        ["diverged"]=0
+        ["ahead"]=1
+        ["behind"]=2
+        ["dirty"]=3
+        ["not_init"]=4
+        ["clean"]=5
+    )
+
+    # Trier et filtrer
+    IFS=$'\n' sorted=($(for line in "${results[@]}"; do
+        repo="${line%%|*}"
+        rest="${line#*|}"
+        raw_status="${rest%%|*}"
+
+        # Si filtre, ignorer les non-matching
+        if [[ -n "$FILTER" && "$raw_status" != "$FILTER" ]]; then
+            continue
+        fi
+
+        echo "${priority[$raw_status]}|${line}"
+    done | sort -n))
+
+    # Affichage
+    if [[ ${#sorted[@]} -eq 0 ]]; then
+        echo "No repositories match the filter '${FILTER}'."
+        exit 0
+    fi
+
+    # Print header with aligned columns
+    printf "\n%-${max_len}s | %s\n" "Repository" "Status"
+    printf -- "$(printf '=%.0s' $(seq 1 "$max_len")) | ======\n"
+
+    for line in "${sorted[@]}"; do
+        line="${line#*|}"
+        repo="${line%%|*}"
+        colored_status="${line##*|}"
+
+        printf "%-${max_len}s | %s\n" "$repo" "$colored_status"
+    done
+
+    echo -e "\nSummary:"
+    total=0
+    for key in diverged ahead behind dirty not_init clean; do
+        value=${counts[$key]}
+        total=$((total + value))
+
+        printf "  %-10s : %d\n" "$key" "$value"
+    done
+    printf "  %-10s : %d\n" "total" "$total"
+}
+
+
+# -------------------------------
+# Parse CLI arguments
+# -------------------------------
+PROFILE=""
+SUBPROFILE=""
+ORG=""
+FILTER=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --profile)
+            PROFILE="$2"
+            shift 2
+            ;;
+        --subprofile)
+            SUBPROFILE="$2"
+            shift 2
+            ;;
+        --filter)
+            FILTER="$2"
+            shift 2
+            ;;
+        *)
+            ORG="$1"
+            shift
+            ;;
+    esac
+done
+
+[ -z "$PROFILE" ] && { echo "Missing --profile"; exit 1; }
+[ -z "$ORG" ] && { echo "Missing ORG argument"; exit 1; }
+
+validate_config
+load_config
+
+echo "[*] Starting gitoscope at $(date)"
+echo "[*] Profile     : ${PROFILE}"
+[[ -n "${SUBPROFILE}" ]] && echo "[*] Subprofile  : ${SUBPROFILE}"
+echo "[*] Org         : ${ORG}"
+[[ -n "${FILTER}" ]] && echo "[*] Filter      : ${FILTER}"
+
+parse_and_check
